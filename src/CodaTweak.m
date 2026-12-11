@@ -1003,6 +1003,8 @@ static const CGFloat kSwipeCommitDistance = 28.0; // swipe-up / horizontal commi
 static const CGFloat kSwipePredictedDistance = 72.0;
 static const CGFloat kDragLiftFactor = 0.35;     // pill follows the finger
 static const CGFloat kDragLiftMax = 20.0;
+static const CGFloat kDragFollowFactor = 0.55;   // horizontal drag: capsule follows the finger, damped
+static const CGFloat kDragFollowMax = 72.0;      // rubber-band asymptote for the follow offset
 static const CGFloat kMarqueeSpeed = 30.0;       // pt per second
 
 #pragma mark - Liquid glass (iOS 26 UIGlassEffect, runtime lookup)
@@ -1912,6 +1914,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *barHostWindowConstraints;
 @property (nonatomic, assign) BOOL dismissalTransitionInFlight;
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
+@property (nonatomic, assign) BOOL swipeHapticFired; // horizontal follow: commit-threshold haptic, once per drag
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
 @property (nonatomic, assign) BOOL slidePending;
 
@@ -2010,7 +2013,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.27";
+    self.title = @"CodaTweak v1.27+follow";
     return self;
 }
 
@@ -4681,6 +4684,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGPoint velocity = [pan velocityInView:capsule];
 
     switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            // Re-grabbing mid-spring: stop the return animation so the
+            // capsule tracks the finger from where it visually is.
+            [capsule.layer removeAllAnimations];
+            [self.barRow.layer removeAllAnimations];
+            break;
+        }
         case UIGestureRecognizerStateChanged: {
             CGFloat horizontal = translation.x;
             CGFloat vertical = translation.y;
@@ -4699,9 +4709,31 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 // Damped lift, capped.
                 CGFloat lift = MAX(vertical * kDragLiftFactor, -kDragLiftMax);
                 self.barRow.transform = CGAffineTransformMakeTranslation(0, lift);
+                capsule.transform = CGAffineTransformIdentity;
+                self.swipeHapticFired = NO;
             } else if (isHorizontal) {
+                // Horizontal drag: the middle capsule follows the finger
+                // with rubber-band damping (side buttons stay put), so
+                // the swipe feels connected instead of dead until release.
                 // A drag that turns horizontal is not a swipe-up: drop lift.
                 self.barRow.transform = CGAffineTransformIdentity;
+                self.swipeUpHapticFired = NO;
+                CGFloat sign = horizontal < 0 ? -1.0 : 1.0;
+                CGFloat follow = sign * kDragFollowMax *
+                    (1.0 - exp(-fabs(horizontal) * kDragFollowFactor / kDragFollowMax));
+                capsule.transform = CGAffineTransformMakeTranslation(follow, 0);
+                // Light haptic the moment the drag crosses the commit
+                // threshold (once per drag, re-armed if it slides back),
+                // mirroring the swipe-up feedback.
+                if (fabs(horizontal) > kSwipeCommitDistance && !self.swipeHapticFired) {
+                    UIImpactFeedbackGenerator *gen =
+                        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+                    [gen prepare];
+                    [gen impactOccurred];
+                    self.swipeHapticFired = YES;
+                } else if (fabs(horizontal) <= kSwipeCommitDistance) {
+                    self.swipeHapticFired = NO;
+                }
             }
             break;
         }
@@ -4715,8 +4747,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                  usingSpringWithDamping:0.82 initialSpringVelocity:0
                                 options:0 animations:^{
                 self.barRow.transform = CGAffineTransformIdentity;
+                capsule.transform = CGAffineTransformIdentity;
             } completion:nil];
             self.swipeUpHapticFired = NO;
+            self.swipeHapticFired = NO;
 
             if (pan.state == UIGestureRecognizerStateCancelled) return;
 
